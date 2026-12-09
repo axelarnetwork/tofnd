@@ -97,6 +97,8 @@ impl SignRequest {
     }
 }
 
+const ALGORITHMS: [Algorithm; 3] = [Algorithm::Ecdsa, Algorithm::Ed25519, Algorithm::MlDsa65];
+
 // vec to array
 fn to_array<T, const N: usize>(v: Vec<T>) -> [T; N] {
     v.try_into()
@@ -167,13 +169,79 @@ async fn test_multisig_ed25519_keygen_sign() {
 
 #[traced_test]
 #[tokio::test]
+async fn test_multisig_mldsa65_keygen_sign() {
+    let key = "multisig key";
+    let (mut client, shutdown_sender) = spin_test_service_and_client().await;
+
+    let request = KeygenRequest::new(key, Algorithm::MlDsa65);
+
+    let response = client.keygen(request).await.unwrap().into_inner();
+    let pub_key = match response.keygen_response.unwrap() {
+        KeygenResponse::PubKey(pub_key) => pub_key,
+        KeygenResponse::Error(err) => {
+            panic!("Got error from keygen: {}", err);
+        }
+    };
+    assert_eq!(pub_key.len(), tofn::mldsa65::PUBLIC_KEY_LENGTH);
+
+    // sign with the pub key set, so that the mnemonic is looked up by it
+    let mut request = SignRequest::new(key, Algorithm::MlDsa65);
+    request.pub_key = pub_key.clone();
+    let msg_digest = request.msg_to_sign.as_slice().try_into().unwrap();
+    let response = client.sign(request).await.unwrap().into_inner();
+    let signature = match response.sign_response.unwrap() {
+        SignResponse::Signature(signature) => signature,
+        SignResponse::Error(err) => {
+            panic!("Got error from sign: {}", err)
+        }
+    };
+    assert_eq!(signature.len(), tofn::mldsa65::SIGNATURE_LENGTH);
+
+    let presence_request = KeyPresenceRequest {
+        key_uid: key.to_string(),
+        pub_key: pub_key.clone(),
+        algorithm: Algorithm::MlDsa65 as i32,
+    };
+    let response = client
+        .key_presence(presence_request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.response, Present as i32);
+
+    // a pub key of another algorithm for the same key_uid is not found
+    let mut request = SignRequest::new(key, Algorithm::MlDsa65);
+    request.pub_key = match client
+        .keygen(KeygenRequest::new(key, Algorithm::Ed25519))
+        .await
+        .unwrap()
+        .into_inner()
+        .keygen_response
+        .unwrap()
+    {
+        KeygenResponse::PubKey(pub_key) => pub_key,
+        KeygenResponse::Error(err) => panic!("Got error from keygen: {}", err),
+    };
+    let response = client.sign(request).await.unwrap().into_inner();
+    assert!(matches!(
+        response.sign_response.unwrap(),
+        SignResponse::Error(_)
+    ));
+
+    shutdown_sender.send(()).unwrap();
+
+    assert!(tofn::mldsa65::verify(&to_array(pub_key), &msg_digest, &signature).unwrap());
+}
+
+#[traced_test]
+#[tokio::test]
 async fn test_multisig_keygen_deterministic_and_unique_keys() {
     let key = "multisig key";
     let (mut client, shutdown_sender) = spin_test_service_and_client().await;
 
     let mut seen_pub_keys = std::collections::HashSet::new();
 
-    for algorithm in [Algorithm::Ecdsa, Algorithm::Ed25519] {
+    for algorithm in ALGORITHMS {
         let request = KeygenRequest::new(key, algorithm);
 
         let response = client.keygen(request.clone()).await.unwrap().into_inner();
@@ -206,7 +274,7 @@ async fn test_multisig_only_sign() {
     let key = "multisig key";
     let (mut client, shutdown_sender) = spin_test_service_and_client().await;
 
-    for algorithm in [Algorithm::Ecdsa, Algorithm::Ed25519] {
+    for algorithm in ALGORITHMS {
         let request = SignRequest::new(key, algorithm);
         let response = client.sign(request).await.unwrap().into_inner();
         let _ = match response.sign_response.unwrap() {
@@ -226,7 +294,7 @@ async fn test_multisig_short_key_fail() {
     let key = "k"; // too short key
     let (mut client, shutdown_sender) = spin_test_service_and_client().await;
 
-    for algorithm in [Algorithm::Ecdsa, Algorithm::Ed25519] {
+    for algorithm in ALGORITHMS {
         let keygen_request = KeygenRequest::new(key, algorithm);
         let keygen_response = client.keygen(keygen_request).await.unwrap().into_inner();
 
@@ -259,7 +327,7 @@ async fn test_multisig_truncated_msg_fail() {
     let key = "key-uid";
     let (mut client, shutdown_sender) = spin_test_service_and_client().await;
 
-    for algorithm in [Algorithm::Ecdsa, Algorithm::Ed25519] {
+    for algorithm in ALGORITHMS {
         // attempt sign with truncated msg digest
         let mut request = SignRequest::new(key, algorithm);
         request.msg_to_sign = vec![32; 31];
@@ -281,7 +349,7 @@ async fn test_multisig_truncated_msg_fail() {
 async fn test_key_presence() {
     let (mut client, shutdown_sender) = spin_test_service_and_client().await;
 
-    for algorithm in [Algorithm::Ecdsa, Algorithm::Ed25519] {
+    for algorithm in ALGORITHMS {
         let presence_request = KeyPresenceRequest {
             key_uid: "key_uid".to_string(),
             pub_key: vec![],

@@ -1,13 +1,14 @@
 use crate::{proto::Algorithm, TofndResult};
 use anyhow::anyhow;
 use tofn::{
-    ecdsa, ed25519,
+    ecdsa, ed25519, mldsa65,
     sdk::api::{MessageDigest, SecretRecoveryKey},
 };
 
 pub enum KeyPair {
     Ecdsa(ecdsa::KeyPair),
     Ed25519(ed25519::KeyPair),
+    MlDsa65(mldsa65::KeyPair),
 }
 
 impl KeyPair {
@@ -31,6 +32,13 @@ impl KeyPair {
 
                 Self::Ed25519(key_pair)
             }
+
+            Algorithm::MlDsa65 => {
+                let key_pair = mldsa65::keygen(secret_recovery_key, session_nonce)
+                    .map_err(|_| anyhow!("Cannot generate keypair"))?;
+
+                Self::MlDsa65(key_pair)
+            }
         })
     }
 
@@ -38,6 +46,7 @@ impl KeyPair {
         match self {
             Self::Ecdsa(key_pair) => key_pair.encoded_verifying_key().into(),
             Self::Ed25519(key_pair) => key_pair.encoded_verifying_key().into(),
+            Self::MlDsa65(key_pair) => key_pair.encoded_verifying_key().into(),
         }
     }
 
@@ -45,6 +54,7 @@ impl KeyPair {
         match self {
             Self::Ecdsa(key_pair) => ecdsa::sign(key_pair.signing_key(), msg_to_sign),
             Self::Ed25519(key_pair) => ed25519::sign(key_pair, msg_to_sign),
+            Self::MlDsa65(key_pair) => mldsa65::sign(key_pair, msg_to_sign),
         }
         .map_err(|_| anyhow!("signing failed"))
     }
