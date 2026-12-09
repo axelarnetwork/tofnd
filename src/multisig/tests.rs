@@ -29,6 +29,13 @@ use crate::proto::{
 
 // set up tests
 async fn spin_test_service_and_client() -> (MultisigClient<Channel>, Sender<()>) {
+    let (client, shutdown_sender, _) = spin_test_service_and_client_with_kv_manager().await;
+    (client, shutdown_sender)
+}
+
+// set up tests, and return the service's kv_manager to change its mnemonics while it runs
+async fn spin_test_service_and_client_with_kv_manager(
+) -> (MultisigClient<Channel>, Sender<()>, KvManager) {
     // create root directory for service
     let root = testdir!();
 
@@ -40,7 +47,7 @@ async fn spin_test_service_and_client() -> (MultisigClient<Channel>, Sender<()>)
         .unwrap();
 
     // create service
-    let service = MultisigServer::new(MultisigService::new(kv_manager));
+    let service = MultisigServer::new(MultisigService::new(kv_manager.clone()));
 
     // create incoming tcp server for service
     let incoming = TcpListener::bind(addr(DEFAULT_TEST_IP, DEFAULT_TEST_PORT).unwrap())
@@ -69,8 +76,8 @@ async fn spin_test_service_and_client() -> (MultisigClient<Channel>, Sender<()>)
         .await
         .unwrap();
 
-    // return the client and the shutdown channel for the service
-    (client, shutdown_sender)
+    // return the client, the shutdown channel and the kv_manager of the service
+    (client, shutdown_sender, kv_manager)
 }
 
 // dummy ctor for KeygenResult
@@ -231,6 +238,83 @@ async fn test_multisig_mldsa65_keygen_sign() {
     shutdown_sender.send(()).unwrap();
 
     assert!(tofn::mldsa65::verify(&to_array(pub_key), &msg_digest, &signature).unwrap());
+}
+
+fn verify(algorithm: Algorithm, pub_key: Vec<u8>, msg_to_sign: &[u8], signature: &[u8]) -> bool {
+    let msg_digest = msg_to_sign.try_into().unwrap();
+    match algorithm {
+        Algorithm::Ecdsa => tofn::ecdsa::verify(&to_array(pub_key), &msg_digest, signature),
+        Algorithm::Ed25519 => tofn::ed25519::verify(&to_array(pub_key), &msg_digest, signature),
+        Algorithm::MlDsa65 => tofn::mldsa65::verify(&to_array(pub_key), &msg_digest, signature),
+    }
+    .unwrap()
+}
+
+#[traced_test]
+#[tokio::test]
+async fn test_multisig_sign_after_mnemonic_rotation() {
+    let key = "multisig key";
+    let (mut client, shutdown_sender, kv_manager) =
+        spin_test_service_and_client_with_kv_manager().await;
+
+    let mut old_pub_keys = vec![];
+    for algorithm in ALGORITHMS {
+        let response = client
+            .keygen(KeygenRequest::new(key, algorithm))
+            .await
+            .unwrap()
+            .into_inner();
+        match response.keygen_response.unwrap() {
+            KeygenResponse::PubKey(pub_key) => old_pub_keys.push(pub_key),
+            KeygenResponse::Error(err) => panic!("Got error from keygen: {}", err),
+        }
+    }
+
+    // rotate the mnemonic; creating it exported it to a file, which rotating refuses to overwrite
+    std::fs::remove_file(kv_manager.io().export_path()).unwrap();
+    kv_manager
+        .handle_mnemonic(&crate::mnemonic::Cmd::Rotate)
+        .await
+        .unwrap();
+
+    for (algorithm, old_pub_key) in ALGORITHMS.into_iter().zip(old_pub_keys) {
+        // keygen now uses the new mnemonic
+        let response = client
+            .keygen(KeygenRequest::new(key, algorithm))
+            .await
+            .unwrap()
+            .into_inner();
+        match response.keygen_response.unwrap() {
+            KeygenResponse::PubKey(pub_key) => assert_ne!(pub_key, old_pub_key),
+            KeygenResponse::Error(err) => panic!("Got error from keygen: {}", err),
+        }
+
+        // the old key is still found by its pub key, and signs with the old mnemonic
+        let presence_request = KeyPresenceRequest {
+            key_uid: key.to_string(),
+            pub_key: old_pub_key.clone(),
+            algorithm: algorithm as i32,
+        };
+        let response = client
+            .key_presence(presence_request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.response, Present as i32);
+
+        let mut request = SignRequest::new(key, algorithm);
+        request.pub_key = old_pub_key.clone();
+        let msg_to_sign = request.msg_to_sign.clone();
+        let response = client.sign(request).await.unwrap().into_inner();
+        let signature = match response.sign_response.unwrap() {
+            SignResponse::Signature(signature) => signature,
+            SignResponse::Error(err) => panic!("Got error from sign: {}", err),
+        };
+
+        assert!(verify(algorithm, old_pub_key, &msg_to_sign, &signature));
+    }
+
+    shutdown_sender.send(()).unwrap();
 }
 
 #[traced_test]
