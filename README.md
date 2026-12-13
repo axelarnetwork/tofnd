@@ -14,7 +14,7 @@ sudo apt install protobuf-compiler
 brew install protobuf
 ```
 
-A C compiler (such as `gcc` or `clang`) is needed too: tofn builds [AWS-LC](https://github.com/aws/aws-lc) for ML-DSA-65 signatures.
+A C compiler (such as `gcc` or `clang`) is needed too: tofn builds [AWS-LC](https://github.com/aws/aws-lc) for ML-DSA-65 and ML-DSA-44 signatures.
 
 ### Cargo
 
