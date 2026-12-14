@@ -104,7 +104,12 @@ impl SignRequest {
     }
 }
 
-const ALGORITHMS: [Algorithm; 3] = [Algorithm::Ecdsa, Algorithm::Ed25519, Algorithm::MlDsa65];
+const ALGORITHMS: [Algorithm; 4] = [
+    Algorithm::Ecdsa,
+    Algorithm::Ed25519,
+    Algorithm::MlDsa65,
+    Algorithm::MlDsa44,
+];
 
 // vec to array
 fn to_array<T, const N: usize>(v: Vec<T>) -> [T; N] {
@@ -240,12 +245,79 @@ async fn test_multisig_mldsa65_keygen_sign() {
     assert!(tofn::mldsa65::verify(&to_array(pub_key), &msg_digest, &signature).unwrap());
 }
 
+#[traced_test]
+#[tokio::test]
+async fn test_multisig_mldsa44_keygen_sign() {
+    let key = "multisig key";
+    let (mut client, shutdown_sender) = spin_test_service_and_client().await;
+
+    let request = KeygenRequest::new(key, Algorithm::MlDsa44);
+
+    let response = client.keygen(request).await.unwrap().into_inner();
+    let pub_key = match response.keygen_response.unwrap() {
+        KeygenResponse::PubKey(pub_key) => pub_key,
+        KeygenResponse::Error(err) => {
+            panic!("Got error from keygen: {}", err);
+        }
+    };
+    assert_eq!(pub_key.len(), tofn::mldsa44::PUBLIC_KEY_LENGTH);
+
+    // sign with the pub key set, so that the mnemonic is looked up by it
+    let mut request = SignRequest::new(key, Algorithm::MlDsa44);
+    request.pub_key = pub_key.clone();
+    let msg_digest = request.msg_to_sign.as_slice().try_into().unwrap();
+    let response = client.sign(request).await.unwrap().into_inner();
+    let signature = match response.sign_response.unwrap() {
+        SignResponse::Signature(signature) => signature,
+        SignResponse::Error(err) => {
+            panic!("Got error from sign: {}", err)
+        }
+    };
+    assert_eq!(signature.len(), tofn::mldsa44::SIGNATURE_LENGTH);
+
+    let presence_request = KeyPresenceRequest {
+        key_uid: key.to_string(),
+        pub_key: pub_key.clone(),
+        algorithm: Algorithm::MlDsa44 as i32,
+    };
+    let response = client
+        .key_presence(presence_request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.response, Present as i32);
+
+    // a pub key of another algorithm for the same key_uid is not found
+    let mut request = SignRequest::new(key, Algorithm::MlDsa44);
+    request.pub_key = match client
+        .keygen(KeygenRequest::new(key, Algorithm::Ed25519))
+        .await
+        .unwrap()
+        .into_inner()
+        .keygen_response
+        .unwrap()
+    {
+        KeygenResponse::PubKey(pub_key) => pub_key,
+        KeygenResponse::Error(err) => panic!("Got error from keygen: {}", err),
+    };
+    let response = client.sign(request).await.unwrap().into_inner();
+    assert!(matches!(
+        response.sign_response.unwrap(),
+        SignResponse::Error(_)
+    ));
+
+    shutdown_sender.send(()).unwrap();
+
+    assert!(tofn::mldsa44::verify(&to_array(pub_key), &msg_digest, &signature).unwrap());
+}
+
 fn verify(algorithm: Algorithm, pub_key: Vec<u8>, msg_to_sign: &[u8], signature: &[u8]) -> bool {
     let msg_digest = msg_to_sign.try_into().unwrap();
     match algorithm {
         Algorithm::Ecdsa => tofn::ecdsa::verify(&to_array(pub_key), &msg_digest, signature),
         Algorithm::Ed25519 => tofn::ed25519::verify(&to_array(pub_key), &msg_digest, signature),
         Algorithm::MlDsa65 => tofn::mldsa65::verify(&to_array(pub_key), &msg_digest, signature),
+        Algorithm::MlDsa44 => tofn::mldsa44::verify(&to_array(pub_key), &msg_digest, signature),
     }
     .unwrap()
 }
