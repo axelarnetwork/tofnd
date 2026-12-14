@@ -1878,6 +1878,7 @@ dependencies = [
  "sha2",
  "tracing",
  "zeroize",
+ "zeroize_derive",
 ]
 
 [[package]]
